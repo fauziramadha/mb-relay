@@ -2489,47 +2489,60 @@ def torrent_download_and_upload(u, out_name, log=lambda s: None):
     log(f"  torrent: {len(files)} file — pilih #{idx} '{fpath[:60]}' "
         f"({fsize/1e6:.0f} MB"
         + (f", {det}p" if det else ", resolusi tak terdeteksi") + ")")
-    _tor_ensure_aria2(log)
-    # unduh HANYA file terpilih; seed-time=0 = berhenti saat lengkap;
-    # lowest-speed-limit memutus unduhan beku (>60 dtk < 20 KB/dtk)
-    # supaya run tidak menggantung sampai timeout workflow.
-    cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
-           "--enable-peer-exchange=true", "--seed-time=0",
-           "--select-file=" + str(idx), "--file-allocation=none",
-           "--lowest-speed-limit=20K", "--summary-interval=60",
-           "--console-log-level=warn",
-           "-d", TOR_DIR, tpath]
-    budget = max(BUDGET_MIN, 20) * 60
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=budget)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"unduh torrent melebihi {budget // 60} mnt — "
-                           "naikkan 'budget_menit' atau pakai torrent "
-                           "dengan seeder/webseed lebih banyak")
-    if p.returncode != 0:
-        tail = (p.stderr or b"").decode("utf-8", "replace")[-200:]
-        raise RuntimeError(f"aria2c gagal (exit {p.returncode}): {tail}")
-    src = os.path.join(TOR_DIR, fpath)
-    if not os.path.exists(src):
-        cand = [os.path.join(r, n)
-                for r, _, ns in os.walk(TOR_DIR)
-                for n in ns if n == os.path.basename(fpath)]
-        if not cand:
-            raise RuntimeError("file hasil unduh tak ditemukan di disk")
-        src = cand[0]
-    if os.path.getsize(src) < 512 * 1024:
-        raise RuntimeError("file video hasil unduh < 512 KB — bukan video")
-    shutil.move(src, out_name)
+    # [Task 134c] RESUME TORRENT: bila file sasaran sudah utuh di disk
+    # (unduhan selesai sebelumnya namun upload terputus — mis. codespace
+    # mati idle-timeout lalu job dijalankan ulang), lewati aria2 dan
+    # langsung upload. Disk /workspaces persisten antar restart; file
+    # hasil aria2 selalu utuh (bitfield torrent terverifikasi).
+    if os.path.exists(out_name) and fsize and \
+            os.path.getsize(out_name) >= fsize:
+        log(f"  {out_name} sudah utuh di disk "
+            f"({os.path.getsize(out_name) / 1e6:.0f} MB) — lewati unduh "
+            "(resume), langsung upload…")
+    else:
+        _tor_ensure_aria2(log)
+        # unduh HANYA file terpilih; seed-time=0 = berhenti saat lengkap;
+        # lowest-speed-limit memutus unduhan beku (>60 dtk < 20 KB/dtk)
+        # supaya run tidak menggantung sampai timeout workflow.
+        cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
+               "--enable-peer-exchange=true", "--seed-time=0",
+               "--select-file=" + str(idx), "--file-allocation=none",
+               "--lowest-speed-limit=20K", "--summary-interval=60",
+               "--console-log-level=warn",
+               "-d", TOR_DIR, tpath]
+        budget = max(BUDGET_MIN, 20) * 60
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=budget)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"unduh torrent melebihi {budget // 60} mnt — "
+                               "naikkan 'budget_menit' atau pakai torrent "
+                               "dengan seeder/webseed lebih banyak")
+        if p.returncode != 0:
+            tail = (p.stderr or b"").decode("utf-8", "replace")[-200:]
+            raise RuntimeError(f"aria2c gagal (exit {p.returncode}): {tail}")
+        src = os.path.join(TOR_DIR, fpath)
+        if not os.path.exists(src):
+            cand = [os.path.join(r, n)
+                    for r, _, ns in os.walk(TOR_DIR)
+                    for n in ns if n == os.path.basename(fpath)]
+            if not cand:
+                raise RuntimeError("file hasil unduh tak ditemukan di disk")
+            src = cand[0]
+        if os.path.getsize(src) < 512 * 1024:
+            raise RuntimeError("file video hasil unduh < 512 KB — bukan video")
+        shutil.move(src, out_name)
     size = os.path.getsize(out_name)
     log(f"  unduh OK ({size/1e6:.0f} MB) — upload ke Abyss…")
     up = abyss_upload(out_name, log=log)
+    if not (isinstance(up, dict) and up.get("status")):
+        # [134c] file DIBIARKAN di disk — run ulang akan lewati unduhan
+        # (resume) dan mencoba upload lagi.
+        raise RuntimeError("upload Abyss ditolak — jalankan ulang run ini "
+                           "(unduhan tak diulang, file masih di disk)")
     try:
         os.remove(out_name)
     except OSError:
         pass
-    if not (isinstance(up, dict) and up.get("status")):
-        raise RuntimeError("upload Abyss ditolak — jalankan ulang run ini "
-                           "(torrent terbukti hidup)")
     return up["slug"], size, det
 
 

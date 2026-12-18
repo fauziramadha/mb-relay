@@ -310,25 +310,37 @@ jobs:
           #    lama+baru; rakit → decode → verifikasi md5 identik.
           params = open(os.environ["RUNNER_TEMP"] +
                         "/zs-params.json", "rb").read()
-          b64 = base64.b64encode(params).decode()
-          md5 = hashlib.md5(params).hexdigest()
-          r = post("/exec", {"cmd": "rm -f /tmp/zs-params.b64"})
-          assert r.get("code") == 0, f"gagal reset file params: {r}"
-          CH = 7000
-          for off in range(0, len(b64), CH):
+
+          def send_params():
+              """Kirim zs-params.json ke codespace BERTAHAP + verifikasi
+              md5. Dipakai jalur utama DAN jalur resume — restart codespace
+              menghapus /tmp (params lenyap) sehingga resume wajib kirim
+              ulang. [Task 134c] dulu jalur resume memakai variabel
+              SEND_PARAMS yang terhapus saat refactor 134b → NameError →
+              job tak pernah dilanjutkan (Dune 5,5 GB unduh selesai,
+              upload putus di tengah jalan, run menggantung)."""
+              b64 = base64.b64encode(params).decode()
+              md5 = hashlib.md5(params).hexdigest()
+              r = post("/exec", {"cmd": "rm -f /tmp/zs-params.b64"})
+              assert r.get("code") == 0, f"gagal reset file params: {r}"
+              CH = 7000
+              for off in range(0, len(b64), CH):
+                  r = post("/exec", {"cmd":
+                          f"printf %s '{b64[off:off+CH]}' >> /tmp/zs-params.b64"})
+                  assert (r.get("code") == 0 and not r.get("out", "").strip()), \
+                      f"gagal kirim params chunk @{off}: {r}"
               r = post("/exec", {"cmd":
-                      f"printf %s '{b64[off:off+CH]}' >> /tmp/zs-params.b64"})
-              assert (r.get("code") == 0 and not r.get("out", "").strip()), \
-                  f"gagal kirim params chunk @{off}: {r}"
-          r = post("/exec", {"cmd":
-                  "base64 -d /tmp/zs-params.b64 > /tmp/zs-params.json && "
-                  '[ "$(md5sum /tmp/zs-params.json | cut -d" " -f1)" '
-                  f"= {md5} ] && "
-                  "rm -f /tmp/zs-params.b64 && echo OK"})
-          print("kirim params:", r.get("code"), r.get("out", "")[:40],
-                f"({len(b64)} char dalam {(len(b64)+CH-1)//CH} chunk)")
-          assert r.get("out", "").strip() == "OK", \
-              f"gagal rakit params (md5 beda/korup): {r}"
+                      "base64 -d /tmp/zs-params.b64 > /tmp/zs-params.json && "
+                      '[ "$(md5sum /tmp/zs-params.json | cut -d" " -f1)" '
+                      f"= {md5} ] && "
+                      "rm -f /tmp/zs-params.b64 && echo OK"})
+              assert r.get("out", "").strip() == "OK", \
+                  f"gagal rakit params (md5 beda/korup): {r}"
+              print("kirim params:", r.get("code"), r.get("out", "")[:40],
+                    f"({len(b64)} char dalam {(len(b64)+CH-1)//CH} chunk)",
+                    flush=True)
+
+          send_params()
 
           # 1b. sinkronkan kode terbaru ke codespace (non-fatal).
           #     Saat codespace dibangunkan, postStartCommand sudah menarik
@@ -422,7 +434,10 @@ jobs:
                                 f"nyalakan ulang #{restarts}…", flush=True)
                           if start_and_wait():
                               try:
-                                  post("/exec", {"cmd": SEND_PARAMS})
+                                  send_params()   # [134c] fungsi, bukan
+                                                  # variabel lama —
+                                                  # params di /tmp hilang
+                                                  # saat codespace restart
                                   r2 = post("/jobstart", {"cmd": JOB_CMD})
                                   print("  ↻ job DILANJUTKAN (resume dari "
                                         "state Codespace)", flush=True)
