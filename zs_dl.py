@@ -573,14 +573,18 @@ def cleanup_workspace(keep=None):
     tak pernah terhapus akan menumpuk sampai disk penuh dan run baru
     ditolak "Disk tidak cukup". File yang jadi target run ini (keep)
     DIPERTAHANKAN agar unduhan setengah-jadi bisa dilanjutkan (resume)
-    dan film yang sudah lengkap bisa dipakai ulang tanpa unduh ulang."""
+    dan film yang sudah lengkap bisa dipakai ulang tanpa unduh ulang.
+    [134c] keep menerima SATU path (str) ATAU kumpulan path (set/list)."""
+    if isinstance(keep, str):
+        keep = {keep}
+    keepset = {os.path.abspath(k) for k in (keep or [])} if keep else set()
     pats = ["*.mp4", "*.mkv", "*.webm", "*.ts", "*.avi", "*.mov",
             "*.flv", "*.m4v", "*.part", "*.tmp"]
     seen, freed = set(), 0
     for pat in pats:
         for f in glob.glob(pat):
             fa = os.path.abspath(f)
-            if fa in seen or (keep and fa == os.path.abspath(keep)):
+            if fa in seen or fa in keepset:
                 continue
             seen.add(fa)
             try:
@@ -2667,7 +2671,13 @@ def main_torrent():
         f"link torrent: {len(lines)}")
     if eps:
         say(f"Episode diminta: {build_episode_spec(eps)} ({len(eps)})")
-    cleanup_workspace()
+    # [Task 134c] file sasaran run ini DIPERTAHANKAN: unduhan yang sudah
+    # lengkap dari run terputus (mis. codespace mati idle-timeout di
+    # tengah upload) bisa langsung lanjut upload tanpa unduh ulang —
+    # dulu cleanup tanpa keep menghapus target run sendiri.
+    keep = {_manual_file_name(judul, is_tv, e, res)
+            for e in (eps or [EPISODE])}
+    cleanup_workspace(keep=keep)
     shutil.rmtree(TOR_DIR, ignore_errors=True)   # sisa run lama
 
     # ---- mode pasangan: series banyak episode (1 torrent per episode)
