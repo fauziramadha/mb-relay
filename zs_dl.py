@@ -2373,6 +2373,65 @@ def _tor_bdecode(data, i=0):
     raise ValueError(f"bencode rusak @ offset {i}")
 
 
+def _tor_info_slice(raw):
+    """[135] (start, end) offset byte RAW nilai 'info' pada file
+    .torrent — utk verifikasi sha1(info)==infohash secara BYTE-EXACT
+    (tanpa re-encode; re-encode bencode tak selalu identik byte)."""
+    i = 1 if raw[:1] == b"d" else 0
+    while i < len(raw) and raw[i:i + 1] != b"e":
+        k, i = _tor_bdecode(raw, i)
+        if k == b"info":
+            start = i
+            _, end = _tor_bdecode(raw, i)
+            return start, end
+        _, i = _tor_bdecode(raw, i)
+    raise ValueError("dict 'info' tidak ditemukan di .torrent")
+
+
+_TOR_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def _tor_cache_get(ih, log=lambda s: None):
+    """[135] .torrent dari CACHE PUBLIK by infohash (itorrents.org dkk),
+    DIVERIFIKASI sha1(info)==infohash (anti torrent tertukar). Return
+    path file lokal, atau None bila tak tersedia/tak valid. Kasus nyata:
+    Family Guy S25E16 — 11 seeder tapi tukar metadata P2P gagal 9 mnt;
+    .torrent-nya tersedia di cache → unduhan lanjut normal."""
+    if len(ih) != 40:
+        return None
+    ih = ih.upper()
+    urls = (f"https://itorrents.org/torrent/{ih}.torrent",
+            f"http://btcache.me/torrent/{ih}",
+            f"https://torrent.itorrents.org/torrent/{ih}.torrent")
+    for url in urls:
+        host = url.split("//")[1].split("/")[0]
+        try:
+            rq = urllib.request.Request(url, headers={"User-Agent": _TOR_UA})
+            d = urllib.request.urlopen(rq, timeout=30).read()
+        except Exception as e:
+            log(f"  · cache {host}: {repr(e)[:60]}")
+            continue
+        if not (len(d) > 200 and d[:1] == b"d"):
+            log(f"  · cache {host}: jawaban bukan .torrent")
+            continue
+        try:
+            s, e = _tor_info_slice(d)
+            if hashlib.sha1(d[s:e]).hexdigest().upper() != ih:
+                log(f"  · cache {host}: hash TIDAK cocok — tolak "
+                    "(anti torrent tertukar)")
+                continue
+        except Exception:
+            log(f"  · cache {host}: .torrent rusak (bencode invalid)")
+            continue
+        out = os.path.join(TOR_DIR, "cache.torrent")
+        with open(out, "wb") as f:
+            f.write(d)
+        log(f"  ✓ .torrent dari cache {host} — hash terverifikasi ✓")
+        return out
+    return None
+
+
 def _tor_files(path):
     """[(idx_1based, path_str, size)] — urutan array files = urutan
     indeks aria2c --select-file (teruji: single-file idx=1)."""
@@ -2436,24 +2495,49 @@ def _tor_get_torrent(u, log=lambda s: None):
                 os.remove(f)
             except OSError:
                 pass
-        # tarik metadata magnet jadi .torrent (DHT + trackers) — magnet
-        # mati/tanpa seeder akan timeout di sini dgn pesan jelas.
-        cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
-               "--bt-metadata-only=true", "--bt-save-metadata=true",
-               "--console-log-level=warn", "--summary-interval=0", u]
-        try:
-            p = subprocess.run(cmd, capture_output=True, timeout=540,
-                               cwd=TOR_DIR)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("metadata magnet tidak datang dalam 9 mnt "
-                               "— torrent mati/tanpa seeder, atau jaringan "
-                               "runner memblokir P2P")
-        got = sorted(glob.glob(os.path.join(TOR_DIR, "*.torrent")))
-        if p.returncode != 0 or not got:
-            raise RuntimeError("gagal menarik metadata magnet (exit "
-                               f"{p.returncode}) — torrent mati / P2P "
-                               "diblokir jaringan runner")
-        return got[0]
+        # [Task 135] metadata magnet: 2 RONDE P2P + FALLBACK CACHE PUBLIK
+        # by infohash di antaranya. Swarm kecil tapi hidup (mis. Family
+        # Guy S25E16: 11 seeder via scrape tracker) bisa gagal tukar
+        # metadata 9 mnt penuh — peer tersebar/nir-kanal-masuk. Cache
+        # memberi .torrent resmi tanpa P2P; hash diverifikasi.
+        ih = (re.search(r"btih:([0-9a-fA-F]{40})", u) or [None, ""])[1]
+        err = ""
+        for ronde in (1, 2):
+            if ronde == 2:
+                log("  ↻ ronde 2: coba tarik metadata via P2P lagi…")
+            # tarik metadata magnet jadi .torrent (DHT + trackers) —
+            # magnet mati/tanpa seeder akan timeout di sini dgn pesan
+            # jelas.
+            cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
+                   "--bt-metadata-only=true", "--bt-save-metadata=true",
+                   "--console-log-level=warn", "--summary-interval=0", u]
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=540,
+                                   cwd=TOR_DIR)
+                got = sorted(glob.glob(os.path.join(TOR_DIR,
+                                                    "*.torrent")))
+                if p.returncode == 0 and got:
+                    return got[0]
+                err = f"exit {p.returncode}"
+            except subprocess.TimeoutExpired:
+                err = "timeout 9 mnt"
+            # ronde P2P gagal → coba cache publik by infohash
+            if ih:
+                t = _tor_cache_get(ih, log)
+                if t:
+                    return t
+        if ih:
+            raise RuntimeError(
+                f"metadata magnet tidak datang (2 ronde × 9 mnt P2P + "
+                f"cache publik; terakhir: {err}) — tracker bisa saja "
+                "menunjuk seeder yang tak terjangkau dari runner. "
+                "Solusi: (a) jalankan ulang run, (b) unggah file "
+                ".torrent-nya langsung lewat panel (ambil dari halaman "
+                "torrent-nya), atau (c) pakai torrent release lain "
+                "dari episode yang sama.")
+        raise RuntimeError("metadata magnet tidak datang dalam 2 ronde "
+                           f"9 mnt — torrent mati/tanpa seeder (btih "
+                           f"bukan hex-40, cache tak bisa; {err})")
     m = re.match(r"data:application/x-bittorrent;base64,(.+)", u, re.S)
     if m:
         try:
