@@ -85,7 +85,9 @@ concurrency:
 jobs:
   unduh:
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    # [Task 136] 200→220 mnt: budget unduh torrent 175 mnt + metadata
+    # (P2P/cache) + upload butuh sesi tunggal tanpa timeout job.
+    timeout-minutes: 220
     # Task 92: actions:write → runner bisa men-dispatch chunk berikutnya
     # via GITHUB_TOKEN (fallback bila CODES_PAT gagal); contents:read utk checkout
     permissions:
@@ -408,7 +410,7 @@ jobs:
                   time.sleep(10)
               return False
 
-          off, deadline, exit_code = 0, time.time() + 9000, None
+          off, deadline, exit_code = 0, time.time() + 12600, None
           full_log, err_streak, restarts = "", 0, 0
           while time.time() < deadline:
               j = None

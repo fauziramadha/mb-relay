@@ -2589,25 +2589,74 @@ def torrent_download_and_upload(u, out_name, log=lambda s: None):
             "(resume), langsung upload…")
     else:
         _tor_ensure_aria2(log)
+        # [Task 136] status RESUME: tampilkan file parsial di disk supaya
+        # tiap siklus restart codespace TERBUKTI maju (bukan "mutar" di
+        # tempat) — pemilik tak bisa membedakan unduhan lanjut vs ulang
+        # dari 0 karena aria2 dulu jalan bisu. CATATAN: aria2 menyimpan
+        # file multi-torrent di TOR_DIR/<info.name>/<fpath> — cari via
+        # walk (basename), utamakan yang punya kontrol .aria2.
+        partial = first = None
+        for _r, _d, fns in os.walk(TOR_DIR):
+            for n in fns:
+                if n != os.path.basename(fpath):
+                    continue
+                cand = os.path.join(_r, n)
+                if first is None:
+                    first = cand
+                if os.path.exists(cand + ".aria2"):
+                    partial = cand
+                    break
+            if partial:
+                break
+        partial = partial or first
+        if partial:
+            ps = os.path.getsize(partial)
+            log(f"  lanjut parsial: {ps/1e6:.0f}/{fsize/1e6:.0f} MB "
+                f"({ps/fsize*100:.0f}%)"
+                + (" — kontrol .aria2 ada, resume otomatis"
+                   if os.path.exists(partial + ".aria2") else
+                   " — TANPA kontrol .aria2: mulai dari 0"))
         # unduh HANYA file terpilih; seed-time=0 = berhenti saat lengkap;
         # lowest-speed-limit memutus unduhan beku (>60 dtk < 20 KB/dtk)
         # supaya run tidak menggantung sampai timeout workflow.
+        # [Task 136] STREAM kemajuan LIVE: dulu capture_output → 30 mnt
+        # TANPA satu baris log (pemilik mengira loop kosong). Kini tiap
+        # summary aria2 (60 dtk: "…456MiB/882MiB(51%) DL:1.2MiB…")
+        # muncul di /joblog → log GitHub Actions real-time.
         cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
                "--enable-peer-exchange=true", "--seed-time=0",
                "--select-file=" + str(idx), "--file-allocation=none",
                "--lowest-speed-limit=20K", "--summary-interval=60",
-               "--console-log-level=warn",
+               "--console-log-level=warn", "--bt-max-peers=80",
                "-d", TOR_DIR, tpath]
-        budget = max(BUDGET_MIN, 20) * 60
-        try:
-            p = subprocess.run(cmd, capture_output=True, timeout=budget)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"unduh torrent melebihi {budget // 60} mnt — "
-                               "naikkan 'budget_menit' atau pakai torrent "
-                               "dengan seeder/webseed lebih banyak")
-        if p.returncode != 0:
-            tail = (p.stderr or b"").decode("utf-8", "replace")[-200:]
-            raise RuntimeError(f"aria2c gagal (exit {p.returncode}): {tail}")
+        # [Task 136] budget unduh torrent 95→175 mnt: swarm kecil butuh
+        # sesi panjang (882 MB @±150 KB/s ≈ 98 mnt); codespace baru
+        # idle-240 tak lagi mati di tengah jalan.
+        budget = max(BUDGET_MIN, 20, 175) * 60
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        t0, last, exceeded = time.time(), "", False
+        for line in proc.stdout:
+            s = line.strip()
+            if s:
+                last = s
+                log("  ⬇ " + s[:120])
+            if time.time() - t0 > budget:
+                exceeded = True
+                break
+        if exceeded:
+            proc.terminate()
+            try:
+                proc.wait(20)
+            except Exception:
+                proc.kill()
+            raise RuntimeError(f"unduh torrent melebihi {budget // 60} mnt"
+                               f" — posisi terakhir: {last[:100]} — naikkan"
+                               " 'budget_menit' atau pakai torrent dengan "
+                               "seeder/webseed lebih banyak")
+        if proc.wait() != 0:
+            raise RuntimeError(f"aria2c gagal (exit {proc.returncode}): "
+                               f"{last[-200:]}")
         src = os.path.join(TOR_DIR, fpath)
         if not os.path.exists(src):
             cand = [os.path.join(r, n)
