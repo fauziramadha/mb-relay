@@ -2315,20 +2315,31 @@ _TOR_VID_EXT = (".mp4", ".m4v", ".mkv", ".avi", ".mov", ".webm", ".ts",
 
 
 def _tor_ensure_aria2(log=lambda s: None):
-    """Codespace Ubuntu punya sudo tanpa password; runner Actions pun
-    tidak punya (tapi jalur ini hanya jalan di codespace)."""
+    """Codespace Ubuntu punya sudo tanpa password. PELAJARAN E2E 134
+    (Codespace fresh, run 18 Des): daftar paket apt USANG dari image →
+    install aria2 404 tanpa apt-get update dulu. Output apt kini
+    dicatat saat gagal (dulu ditelan -qq)."""
     if shutil.which("aria2c"):
         return
-    log("  pasang aria2 (apt)…")
-    for cmd in (["sudo", "apt-get", "-qq", "install", "-y", "aria2"],
-                ["apt-get", "-qq", "install", "-y", "aria2"]):
+    log("  pasang aria2 (apt update + install)…")
+    for upd in (["sudo", "apt-get", "update", "-qq"],
+                ["apt-get", "update", "-qq"]):
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=600)
-            if p.returncode == 0 and shutil.which("aria2c"):
-                return
+            subprocess.run(upd, capture_output=True, timeout=900)
         except Exception:
             pass
-    raise RuntimeError("aria2c tidak tersedia & gagal dipasang di runner")
+    for cmd in (["sudo", "apt-get", "install", "-y", "--no-install-recommends", "aria2"],
+                ["apt-get", "install", "-y", "--no-install-recommends", "aria2"]):
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=900)
+            if p.returncode == 0 and shutil.which("aria2c"):
+                return
+            tail = ((p.stderr or b"") + (p.stdout or b"")).decode("utf-8", "replace")
+            log(f"  apt gagal (exit {p.returncode}): {tail.strip()[-200:]}")
+        except Exception as e:
+            log(f"  apt exception: {repr(e)[:120]}")
+    raise RuntimeError("aria2c tidak tersedia & gagal dipasang di runner "
+                       "(lihat baris apt di atas)")
 
 
 def _tor_bdecode(data, i=0):
