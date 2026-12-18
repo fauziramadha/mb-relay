@@ -14,7 +14,7 @@ on:
         description: "Judul/kata kunci pencarian — ATAU URL detail MovieBox (moviesDetail/…, Task 99: lompat pencarian utk judul yang tak terindeks)"
         required: true
       sumber:
-        description: "Sumber unduhan (Task 96 + 97 + 104b)"
+        description: "Sumber unduhan (Task 96 + 97 + 104b + 134)"
         required: false
         default: "moviebox"
         type: choice
@@ -23,8 +23,9 @@ on:
           - lk21
           - manual
           - hianime
+          - torrent
       link:
-        description: "[manual] Link file final (Cast/Vikingfile/Mega/Google Share, boleh banyak). [hianime] URL halaman download hianime-dl.halahgan.com/download/... (episode apa pun dari seri; kualitas ikut URL; bulk = seluruh seri dari daftar episode)"
+        description: "[manual] Link file final (Cast/Vikingfile/Mega/Google Share, boleh banyak). [hianime] URL halaman download hianime-dl.halahgan.com/download/... (episode apa pun dari seri; kualitas ikut URL; bulk = seluruh seri dari daftar episode). [torrent] magnet:?xt=… / URL file .torrent / data:base64 unggahan panel — 1 per baris; series: baris ke-n = episode ke-n; unduh file video terbesar (prioritas mp4)"
         required: false
         default: ""
       tipe:
