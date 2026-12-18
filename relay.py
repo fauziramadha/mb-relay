@@ -179,15 +179,30 @@ class Relay(BaseHTTPRequestHandler):
                 self._json({"error": "kunci salah"}, 403)
                 return
             n = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(n) if 0 < n < 65536 else b"{}"
+            # [Task 134b] body ≥256 KB → 413 eksplisit (dulu dibaca
+            # kosong diam-diam → "cmd kosong" membingungkan)
+            if n > 262144:
+                self._json({"error": "body terlalu besar (maks 256 KB)"},
+                           413)
+                return
+            body = self.rfile.read(n) if 0 < n < 262144 else b"{}"
             try:
                 data = json.loads(body or b"{}")
             except Exception:
                 self._json({"error": "body bukan JSON"}, 400)
                 return
-            cmd = str(data.get("cmd") or "")[:8000]
+            # [Task 134b] dulu dipotong diam-diam [:8000] — perintah besar
+            # (params unggahan .torrent) terpotong & shell menjalankan
+            # potongan tanpa error → "gagal kirim params". Kini: cap
+            # 65536 + error eksplisit, pengirim besar wajib bertahap.
+            cmd = str(data.get("cmd") or "")
             if not cmd:
                 self._json({"error": "cmd kosong"}, 400)
+                return
+            if len(cmd) > 65536:
+                self._json({"error": f"cmd terlalu panjang "
+                            f"({len(cmd)} > 65536) — kirim bertahap"},
+                           400)
                 return
             if path == "/exec":
                 self.api_exec(cmd)

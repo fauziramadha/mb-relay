@@ -267,7 +267,7 @@ jobs:
         id: monitor
         run: |
           python3 - <<'PY'
-          import base64, json, os, re, time, urllib.request
+          import base64, hashlib, json, os, re, time, urllib.request
 
           BASE = os.environ["RELAY_URL"]
           KEY = os.environ["ZS_EXEC_KEY"]
@@ -301,15 +301,34 @@ jobs:
               with urllib.request.urlopen(req, timeout=60) as r:
                   return json.loads(r.read() or b"{}")
 
-          # 1. kirim parameter (base64 agar aman dari quoting shell)
+          # 1. kirim parameter — [Task 134b] BERTAHAP (chunk ≤7000 char).
+          #    Relay membatasi panjang cmd (8000 char; dulu dipotong
+          #    diam-diam): perintah tunggal "echo <b64>" utk params besar
+          #    (link unggahan .torrent data:…base64 ±29 KB → b64 ±40 KB)
+          #    terpotong → shell hanya menjalankan echo → "OK" tak pernah
+          #    muncul (kasus Ramayana 18 Des). Chunk kecil aman utk relay
+          #    lama+baru; rakit → decode → verifikasi md5 identik.
           params = open(os.environ["RUNNER_TEMP"] +
                         "/zs-params.json", "rb").read()
           b64 = base64.b64encode(params).decode()
-          SEND_PARAMS = (f"echo {b64} | base64 -d > /tmp/zs-params.json "
-                         "&& echo OK")
-          r = post("/exec", {"cmd": SEND_PARAMS})
-          print("kirim params:", r.get("code"), r.get("out", "")[:40])
-          assert "OK" in r.get("out", ""), f"gagal kirim params: {r}"
+          md5 = hashlib.md5(params).hexdigest()
+          r = post("/exec", {"cmd": "rm -f /tmp/zs-params.b64"})
+          assert r.get("code") == 0, f"gagal reset file params: {r}"
+          CH = 7000
+          for off in range(0, len(b64), CH):
+              r = post("/exec", {"cmd":
+                      f"printf %s '{b64[off:off+CH]}' >> /tmp/zs-params.b64"})
+              assert (r.get("code") == 0 and not r.get("out", "").strip()), \
+                  f"gagal kirim params chunk @{off}: {r}"
+          r = post("/exec", {"cmd":
+                  "base64 -d /tmp/zs-params.b64 > /tmp/zs-params.json && "
+                  '[ "$(md5sum /tmp/zs-params.json | cut -d" " -f1)" '
+                  f"= {md5} ] && "
+                  "rm -f /tmp/zs-params.b64 && echo OK"})
+          print("kirim params:", r.get("code"), r.get("out", "")[:40],
+                f"({len(b64)} char dalam {(len(b64)+CH-1)//CH} chunk)")
+          assert r.get("out", "").strip() == "OK", \
+              f"gagal rakit params (md5 beda/korup): {r}"
 
           # 1b. sinkronkan kode terbaru ke codespace (non-fatal).
           #     Saat codespace dibangunkan, postStartCommand sudah menarik
