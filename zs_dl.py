@@ -49,13 +49,13 @@
 #     (mis. run lalu lupa isi token) → register TANPA unduh/upload.
 #   - register retry saat jawaban "still processing" (202).
 #
-# v1.4 (24 Des 2026) — Task 141 MUX STANDAR STREAMING (anti-stuck):
+# v1.4 (24 Des 2026) — Task 141c MUX STANDAR STREAMING (anti-stuck):
 #   - SEBELUM upload: ffmpeg mux best-effort di dalam abyss_upload() →
-#     SEMUA jalur (moviebox / lk21 / manual / hianime / bulk) tercakup.
-#     Resep: H.264 8-bit yuv420p → -c:v copy (selain itu re-encode
-#     libx264 veryfast CRF 23); audio non-AAC-stereo-48k (EAC3/AC3/DTS
-#     5.1 dsb.) → AAC 192k stereo 48k + aresample=async=1; trek audio
-#     DEFAULT dipilih; +faststart; subtitle/data track dibuang.
+#     SEMUA jalur (moviebox / lk21 / manual / hianime / torrent / bulk)
+#     tercakup. Resep: H.264 8-bit yuv420p → -c:v copy (selain itu
+#     re-encode libx264 veryfast CRF 23); audio non-AAC-stereo-48k
+#     (EAC3/AC3/DTS 5.1 dsb.) → AAC 192k stereo 48k + aresample=async=1;
+#     trek audio DEFAULT dipilih; +faststart; subtitle/data track dibuang.
 #     Latar: file lama di-upload byte-identik (-c copy penuh) membawa
 #     EAC3 5.1 ke penonton → player web "stuck di menit tertentu".
 #   - ffmpeg TIDAK ada di image codespace → dipasang apt best-effort
@@ -136,7 +136,7 @@ if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
 
 if SUB_LANG in ("none", "no", "off", "tanpa", "-"):
     SUB_LANG = ""
-if SOURCE not in ("moviebox", "lk21", "manual", "hianime"):
+if SOURCE not in ("moviebox", "lk21", "manual", "hianime", "torrent"):
     SOURCE = "moviebox"
 if TIPE not in ("movie", "tv"):
     TIPE = ""
@@ -587,14 +587,18 @@ def cleanup_workspace(keep=None):
     tak pernah terhapus akan menumpuk sampai disk penuh dan run baru
     ditolak "Disk tidak cukup". File yang jadi target run ini (keep)
     DIPERTAHANKAN agar unduhan setengah-jadi bisa dilanjutkan (resume)
-    dan film yang sudah lengkap bisa dipakai ulang tanpa unduh ulang."""
+    dan film yang sudah lengkap bisa dipakai ulang tanpa unduh ulang.
+    [134c] keep menerima SATU path (str) ATAU kumpulan path (set/list)."""
+    if isinstance(keep, str):
+        keep = {keep}
+    keepset = {os.path.abspath(k) for k in (keep or [])} if keep else set()
     pats = ["*.mp4", "*.mkv", "*.webm", "*.ts", "*.avi", "*.mov",
             "*.flv", "*.m4v", "*.part", "*.tmp"]
     seen, freed = set(), 0
     for pat in pats:
         for f in glob.glob(pat):
             fa = os.path.abspath(f)
-            if fa in seen or (keep and fa == os.path.abspath(keep)):
+            if fa in seen or fa in keepset:
                 continue
             seen.add(fa)
             try:
@@ -2519,6 +2523,567 @@ def main_manual():
     say("=" * 58)
 
 
+# ===================== SOURCE TORRENT (Task 134) =====================
+# Magnet / file .torrent: user menempel baris `magnet:?xt=urn:btih:…`,
+# URL http(s) ke file .torrent, ATAU `data:application/x-bittorrent;
+# base64,…` (unggahan file .torrent dari panel admin — tak perlu
+# hosting). Alur: pastikan aria2 terpasang → (magnet: tarik metadata
+# jadi .torrent via bt-metadata-only) → bedah isi torrent (parser
+# bencode mini) → pilih FILE VIDEO TERBESAR (prioritas .mp4 — pemutar
+# Abyss berbasis browser) → unduh HANYA file itu (--select-file,
+# seed-time=0, putus bila beku <20 KB/dtk) → upload Abyss → register
+# katalog Server 3. Mode pasangan series: baris ke-n ↔ episode ke-n
+# (aturan identik sumber manual Task 98) + chunk budget + marker sisa.
+# =====================================================================
+TOR_DIR = "tor_dl"
+_TOR_VID_EXT = (".mp4", ".m4v", ".mkv", ".avi", ".mov", ".webm", ".ts",
+                ".mpg", ".mpeg", ".flv", ".wmv")
+
+
+def _tor_ensure_aria2(log=lambda s: None):
+    """Codespace Ubuntu punya sudo tanpa password. PELAJARAN E2E 134
+    (Codespace fresh, run 18 Des): daftar paket apt USANG dari image →
+    install aria2 404 tanpa apt-get update dulu. Output apt kini
+    dicatat saat gagal (dulu ditelan -qq)."""
+    if shutil.which("aria2c"):
+        return
+    log("  pasang aria2 (apt update + install)…")
+    for upd in (["sudo", "apt-get", "update", "-qq"],
+                ["apt-get", "update", "-qq"]):
+        try:
+            subprocess.run(upd, capture_output=True, timeout=900)
+        except Exception:
+            pass
+    for cmd in (["sudo", "apt-get", "install", "-y", "--no-install-recommends", "aria2"],
+                ["apt-get", "install", "-y", "--no-install-recommends", "aria2"]):
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=900)
+            if p.returncode == 0 and shutil.which("aria2c"):
+                return
+            tail = ((p.stderr or b"") + (p.stdout or b"")).decode("utf-8", "replace")
+            log(f"  apt gagal (exit {p.returncode}): {tail.strip()[-200:]}")
+        except Exception as e:
+            log(f"  apt exception: {repr(e)[:120]}")
+    raise RuntimeError("aria2c tidak tersedia & gagal dipasang di runner "
+                       "(lihat baris apt di atas)")
+
+
+def _tor_bdecode(data, i=0):
+    """Parser bencode minimal (dict key → str) — cukup utk info.files."""
+    c = data[i:i + 1]
+    if c == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    if c == b"l":
+        out, i = [], i + 1
+        while data[i:i + 1] != b"e":
+            v, i = _tor_bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b"d":
+        out, i = {}, i + 1
+        while data[i:i + 1] != b"e":
+            k, i = _tor_bdecode(data, i)
+            v, i = _tor_bdecode(data, i)
+            out[k.decode("utf-8", "replace") if isinstance(k, bytes)
+                 else k] = v
+        return out, i + 1
+    if c.isdigit():
+        j = data.index(b":", i)
+        n = int(data[i:j])
+        return data[j + 1:j + 1 + n], j + 1 + n
+    raise ValueError(f"bencode rusak @ offset {i}")
+
+
+def _tor_info_slice(raw):
+    """[135] (start, end) offset byte RAW nilai 'info' pada file
+    .torrent — utk verifikasi sha1(info)==infohash secara BYTE-EXACT
+    (tanpa re-encode; re-encode bencode tak selalu identik byte)."""
+    i = 1 if raw[:1] == b"d" else 0
+    while i < len(raw) and raw[i:i + 1] != b"e":
+        k, i = _tor_bdecode(raw, i)
+        if k == b"info":
+            start = i
+            _, end = _tor_bdecode(raw, i)
+            return start, end
+        _, i = _tor_bdecode(raw, i)
+    raise ValueError("dict 'info' tidak ditemukan di .torrent")
+
+
+_TOR_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def _tor_cache_get(ih, log=lambda s: None):
+    """[135] .torrent dari CACHE PUBLIK by infohash (itorrents.org dkk),
+    DIVERIFIKASI sha1(info)==infohash (anti torrent tertukar). Return
+    path file lokal, atau None bila tak tersedia/tak valid. Kasus nyata:
+    Family Guy S25E16 — 11 seeder tapi tukar metadata P2P gagal 9 mnt;
+    .torrent-nya tersedia di cache → unduhan lanjut normal."""
+    if len(ih) != 40:
+        return None
+    ih = ih.upper()
+    urls = (f"https://itorrents.org/torrent/{ih}.torrent",
+            f"http://btcache.me/torrent/{ih}",
+            f"https://torrent.itorrents.org/torrent/{ih}.torrent")
+    for url in urls:
+        host = url.split("//")[1].split("/")[0]
+        try:
+            rq = urllib.request.Request(url, headers={"User-Agent": _TOR_UA})
+            d = urllib.request.urlopen(rq, timeout=30).read()
+        except Exception as e:
+            log(f"  · cache {host}: {repr(e)[:60]}")
+            continue
+        if not (len(d) > 200 and d[:1] == b"d"):
+            log(f"  · cache {host}: jawaban bukan .torrent")
+            continue
+        try:
+            s, e = _tor_info_slice(d)
+            if hashlib.sha1(d[s:e]).hexdigest().upper() != ih:
+                log(f"  · cache {host}: hash TIDAK cocok — tolak "
+                    "(anti torrent tertukar)")
+                continue
+        except Exception:
+            log(f"  · cache {host}: .torrent rusak (bencode invalid)")
+            continue
+        out = os.path.join(TOR_DIR, "cache.torrent")
+        with open(out, "wb") as f:
+            f.write(d)
+        log(f"  ✓ .torrent dari cache {host} — hash terverifikasi ✓")
+        return out
+    return None
+
+
+def _tor_files(path):
+    """[(idx_1based, path_str, size)] — urutan array files = urutan
+    indeks aria2c --select-file (teruji: single-file idx=1)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    t, _ = _tor_bdecode(raw, 0)
+    info = t.get("info", {})
+    base = info.get("name", b"")
+    if isinstance(base, bytes):
+        base = base.decode("utf-8", "replace")
+    files = info.get("files")
+    if isinstance(files, list):                # torrent multi-file
+        out = []
+        for k, fd in enumerate(files, start=1):
+            segs = fd.get("path") or []
+            if segs and isinstance(segs[0], bytes):
+                segs = [s.decode("utf-8", "replace") for s in segs]
+            out.append((k, "/".join(str(s) for s in segs) or str(base),
+                        int(fd.get("length") or 0)))
+        return out
+    return [(1, str(base), int(info.get("length") or 0))]
+
+
+def _tor_pick(files, log=lambda s: None):
+    """File video utama: prioritas .mp4/.m4v (pemutar Abyss = browser);
+    di antara video non-mp4, pilih yang terbesar. Bukan mp4 → warning
+    (mkv sering tidak diputar browser — user dianjurkan torrent mp4)."""
+    vids = [f for f in files
+            if f[1].lower().endswith(_TOR_VID_EXT)]
+    if not vids:
+        raise RuntimeError("torrent tidak memuat file video (isi: "
+                           + ", ".join(f[1] for f in files[:5])[:120] + ")")
+    mp4 = [f for f in vids if f[1].lower().endswith((".mp4", ".m4v"))]
+    pool = mp4 or vids
+    best = max(pool, key=lambda f: f[2])
+    if mp4:
+        big = max(vids, key=lambda f: f[2])
+        if big[2] > best[2] * 1.3:
+            log(f"  ⚠ pilih .mp4 {best[2]/1e6:.0f} MB meski ada file "
+                f"non-mp4 lebih besar: {big[1][:40]} ({big[2]/1e6:.0f} MB)")
+    if not best[1].lower().endswith((".mp4", ".m4v")):
+        log(f"  ⚠ file video utama BUKAN mp4 ({best[1][-40:]}) — "
+            "pemutaran di situs bisa gagal; utamakan torrent .mp4")
+    return best
+
+
+def _tor_res(name):
+    m = re.search(r"(?<![0-9])(2160|1440|1080|720|480|360)[pP]?(?![0-9])",
+                  name or "")
+    return int(m.group(1)) if m else None
+
+
+def _tor_get_torrent(u, log=lambda s: None):
+    """magnet / URL http(s) / data:base64 → path file .torrent lokal."""
+    os.makedirs(TOR_DIR, exist_ok=True)
+    u = u.strip()
+    if u.startswith("magnet:"):
+        _tor_ensure_aria2(log)
+        for f in glob.glob(os.path.join(TOR_DIR, "*.torrent")):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        # [Task 135] metadata magnet: 2 RONDE P2P + FALLBACK CACHE PUBLIK
+        # by infohash di antaranya. Swarm kecil tapi hidup (mis. Family
+        # Guy S25E16: 11 seeder via scrape tracker) bisa gagal tukar
+        # metadata 9 mnt penuh — peer tersebar/nir-kanal-masuk. Cache
+        # memberi .torrent resmi tanpa P2P; hash diverifikasi.
+        ih = (re.search(r"btih:([0-9a-fA-F]{40})", u) or [None, ""])[1]
+        err = ""
+        for ronde in (1, 2):
+            if ronde == 2:
+                log("  ↻ ronde 2: coba tarik metadata via P2P lagi…")
+            # tarik metadata magnet jadi .torrent (DHT + trackers) —
+            # magnet mati/tanpa seeder akan timeout di sini dgn pesan
+            # jelas.
+            cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
+                   "--bt-metadata-only=true", "--bt-save-metadata=true",
+                   "--console-log-level=warn", "--summary-interval=0", u]
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=540,
+                                   cwd=TOR_DIR)
+                got = sorted(glob.glob(os.path.join(TOR_DIR,
+                                                    "*.torrent")))
+                if p.returncode == 0 and got:
+                    return got[0]
+                err = f"exit {p.returncode}"
+            except subprocess.TimeoutExpired:
+                err = "timeout 9 mnt"
+            # ronde P2P gagal → coba cache publik by infohash
+            if ih:
+                t = _tor_cache_get(ih, log)
+                if t:
+                    return t
+        if ih:
+            raise RuntimeError(
+                f"metadata magnet tidak datang (2 ronde × 9 mnt P2P + "
+                f"cache publik; terakhir: {err}) — tracker bisa saja "
+                "menunjuk seeder yang tak terjangkau dari runner. "
+                "Solusi: (a) jalankan ulang run, (b) unggah file "
+                ".torrent-nya langsung lewat panel (ambil dari halaman "
+                "torrent-nya), atau (c) pakai torrent release lain "
+                "dari episode yang sama.")
+        raise RuntimeError("metadata magnet tidak datang dalam 2 ronde "
+                           f"9 mnt — torrent mati/tanpa seeder (btih "
+                           f"bukan hex-40, cache tak bisa; {err})")
+    m = re.match(r"data:application/x-bittorrent;base64,(.+)", u, re.S)
+    if m:
+        try:
+            raw = base64.b64decode(m.group(1))
+        except Exception:
+            raise RuntimeError("base64 .torrent rusak — unggah ulang "
+                               "file-nya")
+        if not raw.startswith(b"d"):
+            raise RuntimeError("isi unggahan bukan file .torrent")
+        out = os.path.join(TOR_DIR, "zs-upload.torrent")
+        with open(out, "wb") as f:
+            f.write(raw)
+        return out
+    if re.match(r"^https?://", u):
+        req = urllib.request.Request(u, headers={"User-Agent": UA})
+        raw = urllib.request.urlopen(req, timeout=120).read()
+        if len(raw) > 4 * 1024 * 1024:
+            raise RuntimeError("file dari URL > 4 MB — bukan .torrent")
+        if not raw.startswith(b"d"):
+            raise RuntimeError("URL bukan file .torrent (isinya bukan "
+                               "bencode)")
+        out = os.path.join(TOR_DIR, "zs-url.torrent")
+        with open(out, "wb") as f:
+            f.write(raw)
+        return out
+    raise RuntimeError("link torrent tidak dikenali — pakai magnet:?xt=…, "
+                        "URL http(s) file .torrent, atau unggahan .torrent")
+
+
+def torrent_download_and_upload(u, out_name, log=lambda s: None):
+    """1 link torrent → unduh file video utama → upload Abyss →
+    (slug, size, res_terdeteksi|None)."""
+    tpath = _tor_get_torrent(u, log)
+    files = _tor_files(tpath)
+    idx, fpath, fsize = _tor_pick(files, log)
+    det = _tor_res(fpath)
+    log(f"  torrent: {len(files)} file — pilih #{idx} '{fpath[:60]}' "
+        f"({fsize/1e6:.0f} MB"
+        + (f", {det}p" if det else ", resolusi tak terdeteksi") + ")")
+    # [Task 134c] RESUME TORRENT: bila file sasaran sudah utuh di disk
+    # (unduhan selesai sebelumnya namun upload terputus — mis. codespace
+    # mati idle-timeout lalu job dijalankan ulang), lewati aria2 dan
+    # langsung upload. Disk /workspaces persisten antar restart; file
+    # hasil aria2 selalu utuh (bitfield torrent terverifikasi).
+    if os.path.exists(out_name) and fsize and \
+            os.path.getsize(out_name) >= fsize:
+        log(f"  {out_name} sudah utuh di disk "
+            f"({os.path.getsize(out_name) / 1e6:.0f} MB) — lewati unduh "
+            "(resume), langsung upload…")
+    else:
+        _tor_ensure_aria2(log)
+        # [Task 136] status RESUME: tampilkan file parsial di disk supaya
+        # tiap siklus restart codespace TERBUKTI maju (bukan "mutar" di
+        # tempat) — pemilik tak bisa membedakan unduhan lanjut vs ulang
+        # dari 0 karena aria2 dulu jalan bisu. CATATAN: aria2 menyimpan
+        # file multi-torrent di TOR_DIR/<info.name>/<fpath> — cari via
+        # walk (basename), utamakan yang punya kontrol .aria2.
+        partial = first = None
+        for _r, _d, fns in os.walk(TOR_DIR):
+            for n in fns:
+                if n != os.path.basename(fpath):
+                    continue
+                cand = os.path.join(_r, n)
+                if first is None:
+                    first = cand
+                if os.path.exists(cand + ".aria2"):
+                    partial = cand
+                    break
+            if partial:
+                break
+        partial = partial or first
+        if partial:
+            ps = os.path.getsize(partial)
+            log(f"  lanjut parsial: {ps/1e6:.0f}/{fsize/1e6:.0f} MB "
+                f"({ps/fsize*100:.0f}%)"
+                + (" — kontrol .aria2 ada, resume otomatis"
+                   if os.path.exists(partial + ".aria2") else
+                   " — TANPA kontrol .aria2: mulai dari 0"))
+        # unduh HANYA file terpilih; seed-time=0 = berhenti saat lengkap;
+        # lowest-speed-limit memutus unduhan beku (>60 dtk < 20 KB/dtk)
+        # supaya run tidak menggantung sampai timeout workflow.
+        # [Task 136] STREAM kemajuan LIVE: dulu capture_output → 30 mnt
+        # TANPA satu baris log (pemilik mengira loop kosong). Kini tiap
+        # summary aria2 (60 dtk: "…456MiB/882MiB(51%) DL:1.2MiB…")
+        # muncul di /joblog → log GitHub Actions real-time.
+        cmd = ["aria2c", "--enable-dht=true", "--enable-dht6=false",
+               "--enable-peer-exchange=true", "--seed-time=0",
+               "--select-file=" + str(idx), "--file-allocation=none",
+               "--lowest-speed-limit=20K", "--summary-interval=60",
+               "--console-log-level=warn", "--bt-max-peers=80",
+               "-d", TOR_DIR, tpath]
+        # [Task 136] budget unduh torrent 95→175 mnt: swarm kecil butuh
+        # sesi panjang (882 MB @±150 KB/s ≈ 98 mnt); codespace baru
+        # idle-240 tak lagi mati di tengah jalan.
+        budget = max(BUDGET_MIN, 20, 175) * 60
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        t0, last, exceeded = time.time(), "", False
+        for line in proc.stdout:
+            s = line.strip()
+            if s:
+                last = s
+                log("  ⬇ " + s[:120])
+            if time.time() - t0 > budget:
+                exceeded = True
+                break
+        if exceeded:
+            proc.terminate()
+            try:
+                proc.wait(20)
+            except Exception:
+                proc.kill()
+            raise RuntimeError(f"unduh torrent melebihi {budget // 60} mnt"
+                               f" — posisi terakhir: {last[:100]} — naikkan"
+                               " 'budget_menit' atau pakai torrent dengan "
+                               "seeder/webseed lebih banyak")
+        if proc.wait() != 0:
+            raise RuntimeError(f"aria2c gagal (exit {proc.returncode}): "
+                               f"{last[-200:]}")
+        src = os.path.join(TOR_DIR, fpath)
+        if not os.path.exists(src):
+            cand = [os.path.join(r, n)
+                    for r, _, ns in os.walk(TOR_DIR)
+                    for n in ns if n == os.path.basename(fpath)]
+            if not cand:
+                raise RuntimeError("file hasil unduh tak ditemukan di disk")
+            src = cand[0]
+        if os.path.getsize(src) < 512 * 1024:
+            raise RuntimeError("file video hasil unduh < 512 KB — bukan video")
+        shutil.move(src, out_name)
+    size = os.path.getsize(out_name)
+    log(f"  unduh OK ({size/1e6:.0f} MB) — upload ke Abyss…")
+    up = abyss_upload(out_name, log=log)
+    if not (isinstance(up, dict) and up.get("status")):
+        # [134c] file DIBIARKAN di disk — run ulang akan lewati unduhan
+        # (resume) dan mencoba upload lagi.
+        raise RuntimeError("upload Abyss ditolak — jalankan ulang run ini "
+                           "(unduhan tak diulang, file masih di disk)")
+    try:
+        os.remove(out_name)
+    except OSError:
+        pass
+    size = up.get("size") or size   # [Task 141] size pasca-mux
+    return up["slug"], size, det
+
+
+def torrent_bulk_pairs(lines, eps, judul, res):
+    """Task 134 — MODE PASANGAN torrent: baris ke-n ↔ episode ke-n
+    (1 torrent per episode). Chunk budget + marker sisa = mekanik
+    identik bulk manual Task 98 (workflow re-dispatch otomatis)."""
+    say(f"\nMODE BULK TORRENT: {len(eps)} episode × 1 torrent — budget "
+        f"chunk {BUDGET_MIN} menit")
+    summary_line(f"- Mode: **BULK torrent** — {len(eps)} episode "
+                 "(baris ke-n → episode ke-n)")
+    results, t0 = [], time.time()
+    rem_links = rem_eps = None
+    for i, (u, ep) in enumerate(zip(lines, eps)):
+        if i > 0 and (time.time() - t0) > BUDGET_MIN * 60:
+            rem_links, rem_eps = lines[i:], eps[i:]
+            say(f"\n\u23f8 Budget chunk tercapai ({BUDGET_MIN} mnt) — "
+                f"{len(rem_eps)} episode ditunda ke chunk berikutnya.")
+            break
+        say(f"\n=== EPISODE {ep} ({i + 1}/{len(eps)}) ===")
+        FILE = _manual_file_name(judul, True, ep, res)
+        r = {"ep": ep, "ok": False, "error": "", "reg_pending": False}
+        try:
+            slug, size, det = torrent_download_and_upload(u, FILE, say)
+            reg_res = det or res
+            r.update(ok=True, slug=slug, size=size, res=reg_res)
+            reg = register_one(slug, ep, reg_res, size, None, None, True,
+                               retries=3)
+            if reg.get("skip"):
+                r["reg_ok"] = None
+            elif reg.get("ok"):
+                r["reg_ok"] = True
+            elif reg.get("retry"):
+                r["reg_pending"] = True
+            else:
+                r["reg_ok"] = False
+                r["reg_error"] = str(reg.get("error"))[:160]
+        except RuntimeError as e:
+            r["error"] = str(e)[:220]
+        except Exception as e:
+            r["error"] = repr(e)[:220]
+        results.append(r)
+        say(f"  \u2714 E{ep} OK slug {r.get('slug')}" if r.get("ok")
+            else f"  \u2718 E{ep} GAGAL: {r['error'][:130]}")
+
+    for r in [x for x in results if x.get("reg_pending")]:
+        reg = register_one(r["slug"], r["ep"], r.get("res") or res,
+                           r["size"], None, None, True, retries=3)
+        r["reg_ok"] = bool(reg.get("ok"))
+        r.pop("reg_pending", None)
+        r["reg_error"] = (None if reg.get("ok")
+                          else str(reg.get("error"))[:160])
+        say(f"  register ulang E{r['ep']}: "
+            + ("OK" if r["reg_ok"] else "masih diproses Abyss"))
+
+    ok_n = sum(1 for r in results if r.get("ok"))
+    reg_n = sum(1 for r in results if r.get("reg_ok"))
+    fail_ep = [r["ep"] for r in results if not r.get("ok")]
+    say("\n" + "=" * 58)
+    say(f"BULK TORRENT: {ok_n} episode terupload, {reg_n} terdaftar, "
+        f"{len(fail_ep)} gagal")
+    for r in results:
+        if r.get("ok"):
+            say(f"  E{r['ep']}: OK slug={r.get('slug')} "
+                f"{r.get('res') or res}p"
+                + ("  [register TERTUNDA — ulang via slug_lama]"
+                   if r.get("reg_ok") is False else ""))
+        else:
+            say(f"  E{r['ep']}: GAGAL — {r['error'][:110]}")
+    if fail_ep:
+        spec_f = build_episode_spec(fail_ep)
+        say(f"Episode gagal: {spec_f} — tempel torrent BARU utk episode "
+            "itu lalu jalankan lagi (token series masih hidup 72 jam).")
+        summary_line(f"- Gagal (torrent baru + episodes `{spec_f}`): "
+                     f"`{spec_f}`")
+    if rem_eps:
+        spec = build_episode_spec(rem_eps)
+        blob = base64.b64encode(json.dumps(rem_links).encode()).decode()
+        say(f"\nSISA {len(rem_eps)} episode → chunk berikutnya otomatis.")
+        say(f"ZS_BULK_REMAIN:{spec}")
+        say(f"ZS_LINK_REMAIN:{blob}")
+        summary_line(f"- Chunk berikutnya (otomatis): episodes `{spec}`")
+    say("=" * 58)
+    if results and ok_n == 0 and not rem_eps:
+        sys.exit(1)
+
+
+def main_torrent():
+    """Alur sumber TORRENT (Task 134): magnet / URL .torrent / unggahan
+    .torrent (data:base64). Film & 1 episode: link dicoba BERURUTAN
+    (kandidat cadangan); series banyak episode: baris ke-n ↔ episode
+    ke-n (1 torrent per episode, aturan Task 98) + chunk otomatis."""
+    egress = mb_ip()
+    say(f"ZS pipeline — SUMBER TORRENT (magnet / .torrent)\n"
+        f"IP egress: {egress}\n")
+    summary_line(f"# ZS Download (Torrent) — {TITLE}")
+    if not LINK:
+        fail("Input 'link' kosong — tempel magnet:?xt=… / URL file "
+             ".torrent, atau unggah file .torrent dari panel admin.")
+    # magnet boleh mengandung koma (param dn= dsb.) — pecah BARIS saja
+    lines = [s.strip() for s in LINK.splitlines() if s.strip()]
+    for u in lines:
+        if not (u.startswith("magnet:")
+                or re.match(r"^https?://", u)
+                or u.startswith("data:application/x-bittorrent;"
+                                "base64,")):
+            fail("Ada baris yang bukan magnet / URL .torrent / unggahan "
+                 f".torrent: {u[:80]}")
+    if len(lines) > 40:
+        fail(f"Maksimal 40 torrent per batch (terdeteksi {len(lines)}).")
+    is_tv = TIPE == "tv"
+    eps = []
+    if EPISODES_SPEC:
+        try:
+            eps = parse_episode_spec(EPISODES_SPEC)
+        except ValueError as e:
+            fail(f"input 'episodes' tidak valid: {e}")
+    judul = (TITLE or "Film").strip()
+    m_res = re.search(r"(\d{3,4})", QUALITY or "")
+    res = int(m_res.group(1)) if m_res else 1080
+    say(f"Judul: {judul} | tipe: {'SERIES' if is_tv else 'Film'} | "
+        f"link torrent: {len(lines)}")
+    if eps:
+        say(f"Episode diminta: {build_episode_spec(eps)} ({len(eps)})")
+    # [Task 134c] file sasaran run ini DIPERTAHANKAN: unduhan yang sudah
+    # lengkap dari run terputus (mis. codespace mati idle-timeout di
+    # tengah upload) bisa langsung lanjut upload tanpa unduh ulang —
+    # dulu cleanup tanpa keep menghapus target run sendiri.
+    keep = {_manual_file_name(judul, is_tv, e, res)
+            for e in (eps or [EPISODE])}
+    cleanup_workspace(keep=keep)
+    shutil.rmtree(TOR_DIR, ignore_errors=True)   # sisa run lama
+
+    # ---- mode pasangan: series banyak episode (1 torrent per episode)
+    if is_tv and len(eps) > 1:
+        if len(lines) != len(eps):
+            fail(f"Jumlah baris link ({len(lines)}) TIDAK SAMA dengan "
+                 f"jumlah episode ({len(eps)}). Aturan: baris link ke-n "
+                 "\u2192 episode ke-n (1 torrent per episode). Atau pilih "
+                 "1 episode saja — semua link jadi kandidat cadangan.")
+        return torrent_bulk_pairs(lines, eps, judul, res)
+
+    # ---- mode tunggal: film / satu episode; link = kandidat berurutan
+    ep = eps[0] if eps else EPISODE
+    FILE = _manual_file_name(judul, is_tv, ep, res)
+    say(f"File target: {FILE}")
+    errs = []
+    for i, u in enumerate(lines):
+        if len(lines) > 1:
+            say(f"[torrent {i + 1}/{len(lines)}]")
+        try:
+            slug, size, det = torrent_download_and_upload(u, FILE, say)
+            break
+        except RuntimeError as e:
+            errs.append(f"torrent#{i + 1}: {e}")
+            say(f"  \u2718 {e}")
+            try:
+                os.remove(FILE)
+            except OSError:
+                pass
+    else:
+        fail("SEMUA torrent gagal:\n  - " + "\n  - ".join(errs[:8])
+             + ("\n  \u2026" if len(errs) > 8 else ""))
+    reg_res = det or res
+    say(f"  upload OK: slug {slug} — file lokal dihapus")
+    reg = register_one(slug, ep if is_tv else 1, reg_res, size, None,
+                       None, is_tv, retries=3)
+    say("\n" + "=" * 58)
+    if reg.get("skip"):
+        say(f"SELESAI (upload OK, [{reg_res}p]). Slug: {slug} — register "
+            "dilewati: token kosong. Isi token di panel lalu pakai mode "
+            "register-saja (slug_lama) untuk mendaftarkan.")
+    elif reg.get("ok"):
+        say(f"SUKSES! Judul TERSEDIA di Server 3 situs (sumber torrent "
+            f"[{reg_res}p]).")
+    else:
+        say(f"SELESAI (upload OK). Slug: {slug} — register GAGAL: "
+            f"{str(reg.get('error'))[:120]}")
+    say("=" * 58)
+
+
 # ===================== SOURCE HIANIME-DL (Task 104b) =====================
 # Anime dari hianime-dl.halahgan.com — alur sama seperti sumber lain:
 # unduh → upload Abyss → register katalog Server 3 (+ subtitle VTT).
@@ -3761,6 +4326,8 @@ def main():
         fail("Input 'episodes' (bulk) tidak bisa dipakai bersama 'slug_lama' ")
     if SOURCE == "manual":
         return main_manual()
+    if SOURCE == "torrent":
+        return main_torrent()
     if SOURCE == "lk21":
         return main_lk21()
     return run_moviebox()
