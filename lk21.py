@@ -87,7 +87,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 LK_DOMAINS = [
-    "https://tv.nontonfilm.red",     # utama (terverifikasi 29 Okt 2026)
+    "https://tv2.layarkaca21.dad",   # [141f 25 Des] tujuan redirect
+                                     # nontonfilm.red — langsung,
+                                     # hindari ketergantungan redirect
+    "https://tv.nontonfilm.red",     # utama lama (301 → layarkaca21)
     "https://tv1.nontonfilm.red",    # mirror cadangan (belum teruji)
     "https://tv2.nontonfilm.red",    # mirror cadangan (belum teruji)
 ]
