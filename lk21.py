@@ -137,7 +137,13 @@ def _b64u_dec(s):
 
 
 def lk_domain():
-    """Domain LK21 aktif — coba satu per satu, cache 30 menit."""
+    """Domain LK21 aktif — coba satu per satu, cache 30 menit.
+
+    [Task 141f — 25 Des 2026] Domain lama nontonfilm.red kini 301 ke
+    tv2.layarkaca21.dad: body tersaji OK tapi href di dalamnya memakai
+    host BARU — pemanggil (lk_search/lk_detail) mencocokkan regex
+    dgn host yang dikembalikan fungsi ini, jadi WAJIB kembalikan
+    host FINAL setelah redirect (r.geturl()), bukan domain input."""
     global _domain_cache
     val, ts = _domain_cache
     if val and time.time() - ts < 1800:
@@ -146,10 +152,11 @@ def lk_domain():
         try:
             r = lk_http(d + "/?s=test", timeout=15, retry=1)
             body = r.read(60000).decode("utf-8", "replace")
+            final = (r.geturl() or d).split("?")[0].rstrip("/")
             r.close()
             if "gmr-" in body or 'id="download"' in body or \
-                    "nontonfilm" in body.lower():
-                _domain_cache = (d.rstrip("/"), time.time())
+                    "nontonfilm" in body.lower() or "layarkaca" in body.lower():
+                _domain_cache = (final, time.time())
                 return _domain_cache[0]
         except Exception:
             continue
